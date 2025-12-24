@@ -13,6 +13,7 @@ declare -A CONFIG=(
     ["BACKEND_DIR"]="${PROJECT_DIR}/backend"
     ["SETUPCFG_TEMPLATE_FILE"]="${PROJECT_DIR}/backend/setup.cfg.template"
     ["SETUPCFG_FILE"]="${PROJECT_DIR}/backend/setup.cfg"
+    ["ENV_DIR"]="${SCRIPT_DIR}/.envs"
     ["ENV_FILE"]="${SCRIPT_DIR}/.env"
     ["DEFAULT_ENV_FILE"]="${SCRIPT_DIR}/.env.default"
     ["CUSTOM_ENV_FILE"]="${SCRIPT_DIR}/.env.custom"
@@ -31,8 +32,9 @@ declare -A CONFIG=(
     ["END_PORT"]="65535"
     ["ALLOC_PORT_NUM"]="7"
     ["OS_TYPE"]=""
+    ["HAS_MYSQL_CONTAINER"]="false"
+    ["HAS_MILVUS_CONTAINER"]="false"
 )
-
 
 declare -A NAMES=(
     ["MYSQL_SERVICE_NAME"]="mysql"
@@ -63,6 +65,7 @@ declare -A NAMES=(
     ["JS_SERVER_DOCKER_NAME"]="jiuwen-js-server"
 )
 
+
 declare -ga PORTS=(
     MYSQL_HOST_PORT
     ETCD_HOST_PORT
@@ -75,6 +78,29 @@ declare -ga PORTS=(
     SANDBOX_GATEWAY_HOST_PORT
     PYTHON_SERVER_HOST_PORT
     JS_SERVER_HOST_PORT
+)
+
+declare -ga CONTAINERS_ADDRS=(
+    MYSQL_SERVICE_NAME
+    MYSQL_DOCKER_NAME
+    ETCD_SERVICE_NAME
+    ETCD_DOCKER_NAME
+    MINIO_SERVICE_NAME
+    MINIO_DOCKER_NAME
+    MILVUS_SERVICE_NAME
+    MILVUS_DOCKER_NAME
+    FRONTEND_SERVICE_NAME
+    FRONTEND_DOCKER_NAME
+    BACKEND_SERVICE_NAME
+    BACKEND_DOCKER_NAME
+    PLUGIN_SERVER_SERVICE_NAME
+    PLUGIN_SERVER_DOCKER_NAME
+    SANDBOX_GATEWAY_SERVICE_NAME
+    SANDBOX_GATEWAY_DOCKER_NAME
+    PYTHON_SERVER_SERVICE_NAME
+    PYTHON_SERVER_DOCKER_NAME
+    JS_SERVER_SERVICE_NAME
+    JS_SERVER_DOCKER_NAME
 )
 
 # ==== Global associative array: Stores all variables from .env (key=variable name, value=variable value) ====
@@ -385,7 +411,6 @@ generate_final_names() {
     local name_suffix=$(generate_random_chars)
     ENV_VARS["NAME_SUFFIX"]=${name_suffix}
 
-
     for key in "${!NAMES[@]}"; do
         info "Generating name for ${key}"
         local value="${NAMES[$key]}" # Predefined default value
@@ -419,10 +444,10 @@ generate_env() {
 
 write_env_to_file() {
     local env_file=$1
-    local name_suffix=${ENV_VARS["NAME_SUFFIX"]}
-
+    local env_dirs=${CONFIG["ENV_DIR"]}
+    local backup_env_file="${env_dirs}/env.${ENV_VARS["NAME_SUFFIX"]}"
+    
     info "Writing variable array ENV_VARS to file: ${env_file}"
-
     > "${env_file}"
     printf "%s\n" "${!ENV_VARS[@]}" | sort | while read -r key; do
         if [[ -n "${key}" ]]; then
@@ -430,8 +455,9 @@ write_env_to_file() {
         fi
     done
 
-    info "Copy ${env_file} to ${env_file}.${name_suffix}"
-    cp ${env_file} ${env_file}.${name_suffix}
+    info "Copy ${env_file} to ${backup_env_file}"
+    mkdir -p ${env_dirs}
+    cp ${env_file} ${backup_env_file}
 }
 
 # ======== Read all .env variables into ENV_VARS associative array ========
@@ -473,6 +499,37 @@ read_env_from_file() {
     done < "${env_file}"
 }
 
+setup_no_proxy_vars() {
+    local no_proxy_addrs="localhost,127.0.0.1"
+
+    # Public IP Address of host machine
+    if [[ -n "${ENV_VARS["IP"]:-}" ]]; then
+        no_proxy_addrs="${no_proxy_addrs},${ENV_VARS["IP"]}"
+    fi
+
+    # all containers
+    for addr in "${CONTAINERS_ADDRS[@]}"; do
+        if [[ -n "${ENV_VARS[$addr]:-}" ]]; then
+            no_proxy_addrs="${no_proxy_addrs},${ENV_VARS[$addr]}"
+        fi
+    done
+
+    if [ -n "${no_proxy:-}" ]; then
+        no_proxy_str="no_proxy=${no_proxy_addrs},${no_proxy}"
+    else
+        no_proxy_str="no_proxy=${no_proxy_addrs}"
+    fi
+
+    if [ -n "${NO_PROXY:-}" ]; then
+        NO_PROXY_STR="NO_PROXY=${no_proxy_addrs},${NO_PROXY}"
+    else
+        NO_PROXY_STR="NO_PROXY=${no_proxy_addrs}"
+    fi
+
+    ENV_VARS["no_proxy_str"]="${no_proxy_str}"
+    ENV_VARS["NO_PROXY_STR"]="${NO_PROXY_STR}"
+}
+
 setup_env_vars() {
     # Detect free ports, assign port numbers to undefined ports
     count_undefined_ports
@@ -482,36 +539,13 @@ setup_env_vars() {
     # If service names, container names, volume names not set, generate non-conflicting names
     generate_final_names
 
-    # Set no_proxy, NO_PROXY values, backend connects to milvus container without proxy
-    local milvus_service_name=${ENV_VARS["MILVUS_SERVICE_NAME"]}
-    local plugin_service_name=${ENV_VARS["PLUGIN_SERVER_SERVICE_NAME"]}
-    local sandbox_gateway_service_name=${ENV_VARS["SANDBOX_GATEWAY_SERVICE_NAME"]}
-
-    local no_proxy_str="no_proxy=${milvus_service_name},${plugin_service_name},${sandbox_gateway_service_name}"
-    local NO_PROXY_STR="NO_PROXY=${milvus_service_name},${plugin_service_name},${sandbox_gateway_service_name}"
-
-    if [ -n "${no_proxy:-}" ]; then
-        no_proxy_str="${no_proxy_str},${no_proxy:-}"
-    fi
-    if [ -n "${NO_PROXY:-}" ]; then
-        NO_PROXY_STR="${NO_PROXY_STR},${NO_PROXY:-}"
-    fi
-
-    ENV_VARS["no_proxy_str"]="${no_proxy_str}"
-    ENV_VARS["NO_PROXY_STR"]="${NO_PROXY_STR}"
+    # Set no_proxy, NO_PROXY values, backend/plugin-server connects to other containers/host-machine without proxy
+    setup_no_proxy_vars
 
     if [[ -z "${ENV_VARS["VITE_API_PROXY_TARGET"]:-}" ]]; then
         local backend_service=${ENV_VARS["BACKEND_SERVICE_NAME"]}
         local backend_port=${ENV_VARS["BACKEND_PORT"]}
         ENV_VARS["VITE_API_PROXY_TARGET"]="http://${backend_service}:${backend_port}/"
-    fi
-
-    if [[ -z "${ENV_VARS["DB_HOST"]:-}" ]]; then
-        ENV_VARS["DB_HOST"]=${ENV_VARS["MYSQL_SERVICE_NAME"]}
-    fi
-
-    if [[ -z "${ENV_VARS["MILVUS_HOST"]:-}" ]]; then
-        ENV_VARS["MILVUS_HOST"]=${ENV_VARS["MILVUS_SERVICE_NAME"]}
     fi
 
     if [[ -z "${ENV_VARS["CODE_SANDBOX_URL"]:-}" ]]; then
@@ -733,8 +767,9 @@ exec_service() {
     local python_server_container=${ENV_VARS["PYTHON_SERVER_DOCKER_NAME"]}
     local js_server_container=${ENV_VARS["JS_SERVER_DOCKER_NAME"]}
     local frontend_container=${ENV_VARS["FRONTEND_DOCKER_NAME"]}
-
     local cmd=${ARGS["CMD1"]}
+    local has_mysql=${CONFIG["HAS_MYSQL_CONTAINER"]}
+    local has_milvus=${CONFIG["HAS_MILVUS_CONTAINER"]}
 
     if [ "${cmd}" = "up" ]; then
         ## Build SSL certificates if script exists
@@ -742,7 +777,7 @@ exec_service() {
         local cmd_args="-d"  # -d only as argument for up, placed after up
 
         # Use local MYSQL
-        if [ ${ENV_VARS["DB_HOST"]} == ${ENV_VARS["MYSQL_SERVICE_NAME"]} ]; then
+        if [ "${has_mysql}" == "true"  ]; then
             ## Start mysql container
             eval "${exec_cmd} -f ${mysql_compose_file} ${cmd} ${cmd_args}" || error "${cmd} mysql container failed"
 
@@ -750,8 +785,9 @@ exec_service() {
             create_db_if_not_exist
         fi
 
+        echo ""
         # Use local MILVUS
-        if [ ${ENV_VARS["MILVUS_HOST"]} == ${ENV_VARS["MILVUS_SERVICE_NAME"]} ]; then
+        if [ ${has_milvus} == "true" ]; then
             ## Start milvus container cluster
             eval "${exec_cmd} -f ${milvus_compose_file} ${cmd} ${cmd_args}" || warning "Milvus container cluster ${cmd} operation failed: The system's memory functionality is disabled, but the other system features still works"
             #wait_for_container_healthy ${milvus_container}
@@ -772,12 +808,12 @@ exec_service() {
         local compose_files="-f ${jiuwen_compose_file} -f ${plugin_compose_file}"
 
         # Use local MILVUS
-        if [ ${ENV_VARS["MILVUS_HOST"]} == ${ENV_VARS["MILVUS_SERVICE_NAME"]} ]; then
+        if [ ${has_milvus} == "true"  ]; then
             compose_files="${compose_files} -f ${milvus_compose_file}"
         fi
 
         # Use local MYSQL
-        if [ ${ENV_VARS["DB_HOST"]} == ${ENV_VARS["MYSQL_SERVICE_NAME"]} ]; then
+        if [ "${has_mysql}" == "true"  ]; then
             compose_files="${compose_files} -f ${mysql_compose_file}"
         fi
 
@@ -920,7 +956,6 @@ up_down_service() {
     elif [ ${cmd} == "down" ]; then
         eval "${exec_cmd} down" || error "down ${service} failed"
         eval "${exec_cmd} rm -f" || error "remove ${service} failed"
-        clean ${service}
     else
         error "Invalid operation: ${cmd}! Only supports: up/down"
     fi
@@ -945,8 +980,10 @@ generate_config_files() {
     local plugin_template_file=${CONFIG["PLUGIN_COMPOSE_TEMPLATE_FILE"]}
     local plugin_compose_file=${CONFIG["PLUGIN_COMPOSE_FILE"]}
     local nginx_template_file=${CONFIG["NGINX_TEMPLE_FILE"]}
-    local nginx_file="${CONFIG["CONFIG_DIR"]}/${ENV_VARS["NGINX_FILE_NAME"]}"
+    local nginx_dir="${CONFIG["CONFIG_DIR"]}/.nginx-files"
+    local nginx_file="${nginx_dir}/${ENV_VARS["NGINX_FILE_NAME"]}"
 
+    mkdir -p ${nginx_dir}
     generate_config_file ${jiuwen_template_file} ${jiuwen_compose_file}
     generate_config_file ${milvus_template_file} ${milvus_compose_file}
     generate_config_file ${mysql_template_file} ${mysql_compose_file}
@@ -997,8 +1034,9 @@ process_env() {
     local cmd1=${ARGS["CMD1"]}
     local cmd2=${ARGS["CMD2"]}
 
+    get_local_ip
     if [ "${cmd1}" == "up" -o "${cmd2}" == "up" ]; then
-         if [ -z ${ARGS["ENV_FILE"]} ]; then
+        if [ -z ${ARGS["ENV_FILE"]} ]; then
             generate_env
         else
             read_env_from_file ${ARGS["ENV_FILE"]}
@@ -1011,27 +1049,61 @@ process_env() {
         fi
     fi
 
-}
-
-clean() {
-    local env_file="${CONFIG["ENV_FILE"]}.${ENV_VARS["NAME_SUFFIX"]}"
-    local config_dir="${CONFIG["CONFIG_DIR"]}"
-    local milvus_dir="${config_dir}/${ENV_VARS["MILVUS_VOLUME"]}"
-    local nginx_file="${config_dir}/${ENV_VARS["NGINX_FILE_NAME"]}"
-    local phase="$1"
-
-    if [ ${phase} == "down" -o ${phase} == "milvus" ]; then
-        if [ -d ${milvus_dir} ]; then
-            rm -rf ${milvus_dir}
+    if [[ "${ENV_VARS["DB_TYPE"]:-}" == "mysql" ]]; then
+        if [ -z "${ENV_VARS["DB_HOST"]:-}" ]; then
+            ENV_VARS["DB_HOST"]=${ENV_VARS["MYSQL_SERVICE_NAME"]}
+            CONFIG["HAS_MYSQL_CONTAINER"]="true"
+        elif [ "${ENV_VARS["DB_HOST"]}" == "${ENV_VARS["MYSQL_SERVICE_NAME"]}" ]; then
+            CONFIG["HAS_MYSQL_CONTAINER"]="true"
         fi
     fi
-    rm -f "${env_file}"
-    rm -f "${nginx_file}"
-    #rm -f "${CONFIG["JIUWEN_COMPOSE_FILE"]}"
-    #rm -f "${CONFIG["MYSQL_COMPOSE_FILE"]}"
-    #rm -f "${CONFIG["MILVUS_COMPOSE_FILE"]}"
-    #rm -f "${CONFIG["PLUGIN_COMPOSE_FILE"]}"
+
+    if [[ -z "${ENV_VARS["MILVUS_HOST"]:-}" ]]; then
+        ENV_VARS["MILVUS_HOST"]=${ENV_VARS["MILVUS_SERVICE_NAME"]}
+        CONFIG["HAS_MILVUS_CONTAINER"]="true"
+    elif [ "${ENV_VARS["MILVUS_HOST"]}" == "${ENV_VARS["MILVUS_SERVICE_NAME"]}" ]; then
+        CONFIG["HAS_MILVUS_CONTAINER"]="true"
+    fi
 }
+
+show_deploy_prompt() {
+    local cmd1=${ARGS["CMD1"]}
+    local cmd2=${ARGS["CMD2"]}
+
+    if [[ "${cmd1}" == "up" || "${cmd2}" == "up"  ]]; then
+        local backup_env_file="${CONFIG["ENV_DIR"]}/env.${ENV_VARS["NAME_SUFFIX"]}"
+        info "Backup ENV file: ${backup_env_file}"
+    fi
+
+    if [[ "${cmd1}" == "up" || ( "${cmd1}" == "jiuwen" && "${cmd2}" == "up" ) ]]; then
+        local frontend_port=${ENV_VARS["FRONTEND_HOST_PORT"]}
+        local ip_addr=${ENV_VARS["IP"]}
+        info "openJiuwen Agent Platform:"
+        info "\tLocal access: https://localhost:${frontend_port}"
+        if [ -n "${ip_addr}" ]; then
+            info "\tNetwork access: https://${ip_addr}:${frontend_port}"
+        fi
+    fi
+
+    if [[ "${cmd1}" == "mysql" && "${cmd2}" == "up"  ]]; then
+        success "MYSQL Server started"
+        info "To use it, please set the following value in .env:"
+        echo "DB_HOST=localhost"
+        echo "DB_PORT=${ENV_VARS["MYSQL_HOST_PORT"]}"
+        echo "DB_USER=root"
+        echo "DB_PASSWORD=${ENV_VARS["DB_ROOT_PASSWORD"]}"
+        info ""
+    fi
+
+    if [[ "${cmd1}" == "milvus" && "${cmd2}" == "up"  ]]; then
+        success "Milvus Server started"
+        info "To use it, please set the following value in .env:"
+        echo "MILVUS_HOST=localhost"
+        echo "MILVUS_PORT=${ENV_VARS["MILVUS_HOST_PORT"]}"
+        info ""
+    fi
+}
+
 
 # ==================== Main function ====================
 main() {
@@ -1039,48 +1111,38 @@ main() {
     info "${CONFIG["OS_TYPE"]}"
     info "Executing command: $@"
     parse_args "$@"
-    local cmd1=${ARGS["CMD1"]}
-    local cmd2=${ARGS["CMD2"]}
+    local cmd=${ARGS["CMD1"]}
 
-    if [ "${cmd1}" == "conf" ]; then
-        check_source_code_dir
-        generate_setup_cfg
-    elif [ "${cmd1}" == "up" ]; then
-        process_env
-        check_docker
-        generate_config_files
-        exec_service
-    elif [ "${cmd1}" == "down" ]; then
-        process_env
-        check_docker
-        generate_config_files
-        exec_service
-        clean ${cmd1}
-    elif [ "${cmd1}" == "milvus" -o "${cmd1}" == "jiuwen" -o "${cmd1}" == "mysql" -o "${cmd1}" == "plugin"]; then
-        process_env
-        check_docker
-        generate_config_files
-        up_down_service
-    fi
+    case "${cmd}" in
+        "conf")
+            check_source_code_dir
+            generate_setup_cfg
+            ;;
+        "up")
+            process_env
+            check_docker
+            generate_config_files
+            exec_service
+            ;;
+        "down")
+            process_env
+            check_docker
+            generate_config_files
+            exec_service
+            ;;
 
-    if [[ "${cmd1}" == "up" || "${cmd2}" == "up"  ]]; then
-        local env_file=${CONFIG["ENV_FILE"]}
-        local name_suffix=${ENV_VARS["NAME_SUFFIX"]}
+        "milvus"|"jiuwen"|"mysql"|"plugin")
+            process_env
+            check_docker
+            generate_config_files
+            up_down_service
+            ;;
+        *)
+            info "Unsupported command: ${cmd}"
+            ;;
+    esac
 
-        #cp ${env_file} ${env_file}.${name_suffix}
-        info "Backup ENV file: ${env_file}.${name_suffix}"
-    fi
-
-    if [[ "${cmd1}" == "up" || ( "${cmd1}" == "jiuwen" && "${cmd2}" == "up" ) ]]; then
-        get_local_ip
-        local frontend_port=${ENV_VARS["FRONTEND_HOST_PORT"]}
-        local ip_addr=${ENV_VARS["IP"]}
-        info "OpenJiuwen Intelligent Platform:"
-        info "\tLocal access: https://localhost:${frontend_port}"
-        if [ -n "${ip_addr}" ]; then
-            info "\tNetwork access: https://${ip_addr}:${frontend_port}"
-        fi
-    fi
+    show_deploy_prompt
 }
 
 # Execute main function
